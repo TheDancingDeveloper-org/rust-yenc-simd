@@ -6,7 +6,7 @@
 
 use thiserror::Error;
 
-#[derive(Error, Debug)]
+#[derive(Error, Debug, PartialEq, Eq)]
 pub enum YencError {
     #[error("Missing =ybegin header")]
     MissingHeader,
@@ -18,8 +18,25 @@ pub enum YencError {
     InvalidData(String),
 }
 
+/// Metadata of a decoded yEnc article, returned by [`decode_yenc_into`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YencMetadata {
+    /// Filename from =ybegin header.
+    pub filename: Option<String>,
+    /// Byte offset in the final file (from =ypart begin=, 0-indexed).
+    pub part_begin: Option<u64>,
+    /// Byte offset end in the final file (from =ypart end=).
+    pub part_end: Option<u64>,
+    /// Total file size (from =ybegin size=).
+    pub file_size: Option<u64>,
+    /// Part number.
+    pub part_number: Option<u32>,
+    /// CRC32 of the decoded data.
+    pub crc32: u32,
+}
+
 /// Result of decoding a yEnc article.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct YencDecodeResult {
     /// Decoded binary data.
     pub data: Vec<u8>,
@@ -40,7 +57,37 @@ pub struct YencDecodeResult {
 /// Decode a yEnc-encoded article body.
 ///
 /// Handles raw NNTP article data including headers before the yEnc body.
+///
+/// For callers that decode many articles and want to reuse a pooled output
+/// buffer across calls, prefer [`decode_yenc_into`].
 pub fn decode_yenc(raw: &[u8]) -> Result<YencDecodeResult, YencError> {
+    let mut data = Vec::new();
+    let meta = decode_yenc_into(raw, &mut data)?;
+    Ok(YencDecodeResult {
+        data,
+        filename: meta.filename,
+        part_begin: meta.part_begin,
+        part_end: meta.part_end,
+        file_size: meta.file_size,
+        part_number: meta.part_number,
+        crc32: meta.crc32,
+    })
+}
+
+/// Decode a yEnc-encoded article body into a caller-provided output buffer.
+///
+/// Clears `out` before decoding and writes decoded bytes directly into it,
+/// reusing its existing heap capacity when sufficient to avoid per-article
+/// allocations.
+///
+/// Handles raw NNTP article data including headers before the yEnc body.
+///
+/// On error (including [`YencError::CrcMismatch`]), `out` is cleared while
+/// preserving its allocated capacity so callers never observe stale or
+/// unverified data.
+pub fn decode_yenc_into(raw: &[u8], out: &mut Vec<u8>) -> Result<YencMetadata, YencError> {
+    out.clear();
+
     // Find =ybegin line
     let ybegin_pos = find_line_starting_with(raw, b"=ybegin ").ok_or(YencError::MissingHeader)?;
     let ybegin_end = find_newline(raw, ybegin_pos).unwrap_or(raw.len());
@@ -101,19 +148,20 @@ pub fn decode_yenc(raw: &[u8]) -> Result<YencDecodeResult, YencError> {
         data_region_end -= 1;
     }
 
-    // Decode the data region
+    // Decode the data region into `out`, reusing existing capacity when sufficient
     let data_region = &raw[data_start..data_region_end];
-    let mut decoded = Vec::with_capacity(data_region.len());
-    decode_body(data_region, &mut decoded);
+    out.reserve(data_region.len());
+    decode_body(data_region, out);
 
     // CRC32
-    let crc = crc32fast::hash(&decoded);
+    let crc = crc32fast::hash(out);
 
     if let Some(expected_crc_str) =
         extract_param(&yend_str, "pcrc32").or_else(|| extract_param(&yend_str, "crc32"))
         && let Ok(expected_crc) = u32::from_str_radix(&expected_crc_str, 16)
         && crc != expected_crc
     {
+        out.clear();
         return Err(YencError::CrcMismatch {
             expected: expected_crc,
             actual: crc,
@@ -123,8 +171,7 @@ pub fn decode_yenc(raw: &[u8]) -> Result<YencDecodeResult, YencError> {
     // Adjust part_begin to 0-indexed (yEnc uses 1-based)
     let part_begin = part_begin.map(|b| b.saturating_sub(1));
 
-    Ok(YencDecodeResult {
-        data: decoded,
+    Ok(YencMetadata {
         filename,
         part_begin,
         part_end,
@@ -420,15 +467,12 @@ mod tests {
 
     #[test]
     fn test_decode_body_with_escapes() {
-        // Encode byte 0x00 (NUL): encoded = 42 = 0x2A, but that needs escaping?
-        // No — only specific encoded values need escaping: NUL(0x00), LF(0x0A), CR(0x0D), '='(0x3D)
-        // Byte 0xD6 encodes to (0xD6 + 42) % 256 = 0x00 — NUL, must be escaped
-        // Escape: '=' followed by (0x00 + 64) = 0x40 = '@'
-        let mut encoded = Vec::new();
-        encoded.push(b'=');
-        encoded.push(b'@'); // escape for NUL: (0x40 - 64 - 42) mod 256 = 0xD6... wait
-        // Let's verify: =@ means (@ - 106) = (64 - 106) mod 256 = 214 = 0xD6
-        // Actually let's just test with known values
+        // Byte 0xD6 encodes to (0xD6 + 42) % 256 = 0x00 (NUL), which must be escaped
+        // as '=' followed by (0x00 + 64) = 0x40 ('@').
+        let mut decoded_escape = Vec::new();
+        decode_body_scalar(b"=@", &mut decoded_escape);
+        assert_eq!(decoded_escape, [0xD6]);
+
         let original = b"Test";
         let enc: Vec<u8> = original.iter().map(|b| b.wrapping_add(42)).collect();
         let mut decoded = Vec::new();
@@ -599,11 +643,8 @@ mod tests {
 
         let mut article = Vec::new();
         article.extend_from_slice(
-            format!(
-                "=ybegin part=1 line=128 size=10000 name=big.bin\r\n\
-                      =ypart begin=1 end=10000\r\n"
-            )
-            .as_bytes(),
+            b"=ybegin part=1 line=128 size=10000 name=big.bin\r\n\
+              =ypart begin=1 end=10000\r\n",
         );
         article.extend_from_slice(&body);
         article
@@ -644,5 +685,288 @@ mod tests {
     fn test_missing_footer() {
         let err = decode_yenc(b"=ybegin line=128 size=10 name=test.bin\ndata\n").unwrap_err();
         assert!(matches!(err, YencError::MissingFooter));
+    }
+
+    fn assert_parity(raw: &[u8], buf: &mut Vec<u8>) {
+        let expected = decode_yenc(raw);
+        let actual = decode_yenc_into(raw, buf);
+        match (expected, actual) {
+            (Ok(res), Ok(meta)) => {
+                assert_eq!(buf.as_slice(), res.data.as_slice());
+                assert_eq!(meta.filename, res.filename);
+                assert_eq!(meta.part_begin, res.part_begin);
+                assert_eq!(meta.part_end, res.part_end);
+                assert_eq!(meta.file_size, res.file_size);
+                assert_eq!(meta.part_number, res.part_number);
+                assert_eq!(meta.crc32, res.crc32);
+            }
+            (Err(e1), Err(e2)) => {
+                assert_eq!(e1, e2);
+                assert!(buf.is_empty(), "out buffer must be cleared on error");
+            }
+            (expected, actual) => {
+                panic!("parity mismatch: decode_yenc={expected:?}, decode_yenc_into={actual:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_decode_yenc_into_empty_input_and_empty_body() {
+        let mut buf = Vec::with_capacity(256);
+        buf.extend_from_slice(b"stale bytes");
+        let cap = buf.capacity();
+        let ptr = buf.as_ptr();
+
+        // Completely empty input -> MissingHeader, buffer cleared, capacity preserved
+        let err = decode_yenc_into(b"", &mut buf).unwrap_err();
+        assert_eq!(err, YencError::MissingHeader);
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), cap);
+        assert_eq!(buf.as_ptr(), ptr);
+
+        // Valid article with empty body -> Ok with empty output, stale data cleared
+        buf.extend_from_slice(b"more stale data");
+        let empty_article =
+            b"=ybegin line=128 size=0 name=empty.bin\r\n=yend size=0 crc32=00000000\r\n";
+        let meta = decode_yenc_into(empty_article, &mut buf).unwrap();
+        assert!(buf.is_empty());
+        assert_eq!(meta.filename.as_deref(), Some("empty.bin"));
+        assert_eq!(meta.file_size, Some(0));
+        assert_eq!(meta.crc32, 0);
+        assert_eq!(buf.capacity(), cap);
+        assert_eq!(buf.as_ptr(), ptr);
+
+        assert_parity(empty_article, &mut buf);
+    }
+
+    #[test]
+    fn test_decode_yenc_into_escape_sequences_and_simd_boundaries() {
+        // Construct encoded bodies with escape sequences right on SSE2 (15/16) and
+        // AVX2 (31/32) boundaries as well as at the start and very end of the body.
+        // Critical bytes whose (+42) encoding requires escaping:
+        // 0xD6 -> 0x00 (NUL), 0xE0 -> 0x0A (LF), 0xE3 -> 0x0D (CR), 0x13 -> 0x3D ('=').
+        for escape_offset in [0usize, 1, 14, 15, 16, 30, 31, 32, 63, 64] {
+            let mut body = Vec::new();
+            let mut expected = Vec::new();
+
+            // Fill safe prefix bytes up to `escape_offset`
+            for i in 0..escape_offset {
+                let raw_byte = b'A' + (i % 26) as u8;
+                expected.push(raw_byte);
+                body.push(raw_byte.wrapping_add(42));
+            }
+
+            // Place all four critical escape sequences back-to-back
+            for &raw_byte in &[0xD6u8, 0xE0, 0xE3, 0x13] {
+                let enc = raw_byte.wrapping_add(42);
+                expected.push(raw_byte);
+                body.push(b'=');
+                body.push(enc.wrapping_add(64));
+            }
+
+            // Add a clean tail to cross another SIMD lane, ending on a final escape
+            for i in 0..35 {
+                let raw_byte = b'a' + (i % 26) as u8;
+                expected.push(raw_byte);
+                body.push(raw_byte.wrapping_add(42));
+            }
+            let tail_critical = 0x13u8; // encodes to '=' -> "==" escaped as "=}"
+            expected.push(tail_critical);
+            body.push(b'=');
+            body.push(tail_critical.wrapping_add(42).wrapping_add(64));
+
+            let crc = crc32fast::hash(&expected);
+            let mut article = Vec::new();
+            article.extend_from_slice(
+                format!(
+                    "=ybegin line=128 size={} name=esc_{escape_offset}.bin\r\n",
+                    expected.len()
+                )
+                .as_bytes(),
+            );
+            article.extend_from_slice(&body);
+            article.extend_from_slice(
+                format!("\r\n=yend size={} crc32={crc:08X}\r\n", expected.len()).as_bytes(),
+            );
+
+            let mut buf = Vec::with_capacity(512);
+            let meta = decode_yenc_into(&article, &mut buf).unwrap();
+            assert_eq!(buf, expected, "mismatch for escape_offset={escape_offset}");
+            assert_eq!(meta.crc32, crc);
+            assert_parity(&article, &mut buf);
+        }
+    }
+
+    #[test]
+    fn test_decode_yenc_into_crlf_and_lf_variants() {
+        // Test CRLF, LF, CRLF split across SSE2/AVX2 boundaries (15/16 and 31/32),
+        // and NNTP headers before =ybegin.
+        for crlf_pos in [1usize, 15, 16, 31, 32, 47, 63] {
+            let mut expected = Vec::new();
+            let mut body_crlf = Vec::new();
+            let mut body_lf = Vec::new();
+
+            for i in 0..80usize {
+                if i == crlf_pos {
+                    body_crlf.extend_from_slice(b"\r\n");
+                    body_lf.push(b'\n');
+                }
+                let raw_byte = b'0' + (i % 10) as u8;
+                expected.push(raw_byte);
+                let enc = raw_byte.wrapping_add(42);
+                body_crlf.push(enc);
+                body_lf.push(enc);
+            }
+
+            let crc = crc32fast::hash(&expected);
+
+            let mut art_crlf = Vec::new();
+            art_crlf.extend_from_slice(
+                format!(
+                    "Subject: crlf test\r\n\r\n\
+                     =ybegin part=2 line=128 size={} name=crlf.bin\r\n\
+                     =ypart begin=101 end={}\r\n",
+                    expected.len() + 100,
+                    expected.len() + 100,
+                )
+                .as_bytes(),
+            );
+            art_crlf.extend_from_slice(&body_crlf);
+            art_crlf.extend_from_slice(
+                format!(
+                    "\r\n=yend size={} part=2 pcrc32={crc:08X}\r\n",
+                    expected.len()
+                )
+                .as_bytes(),
+            );
+
+            let mut art_lf = Vec::new();
+            art_lf.extend_from_slice(
+                format!("=ybegin line=128 size={} name=lf.bin\n", expected.len()).as_bytes(),
+            );
+            art_lf.extend_from_slice(&body_lf);
+            art_lf.extend_from_slice(
+                format!("\n=yend size={} crc32={crc:08X}\n", expected.len()).as_bytes(),
+            );
+
+            let mut buf = Vec::with_capacity(256);
+            let meta_crlf = decode_yenc_into(&art_crlf, &mut buf).unwrap();
+            assert_eq!(buf, expected);
+            assert_eq!(meta_crlf.part_begin, Some(100));
+            assert_eq!(meta_crlf.part_number, Some(2));
+            assert_parity(&art_crlf, &mut buf);
+
+            let meta_lf = decode_yenc_into(&art_lf, &mut buf).unwrap();
+            assert_eq!(buf, expected);
+            assert_eq!(meta_lf.filename.as_deref(), Some("lf.bin"));
+            assert_parity(&art_lf, &mut buf);
+        }
+    }
+
+    #[test]
+    fn test_decode_yenc_into_prepopulated_and_reused_capacity() {
+        let large: Vec<u8> = (0..16_384).map(|i| (i % 256) as u8).collect();
+        let small: Vec<u8> = b"short payload".to_vec();
+        let larger: Vec<u8> = (0..65_536).map(|i| ((i * 31) % 256) as u8).collect();
+
+        let (enc_large, crc_large) =
+            crate::encode_article(&large, "large.bin", 1, 2, 0, large.len() as u64 * 2);
+        let (enc_small, crc_small) =
+            crate::encode_article(&small, "small.bin", 1, 1, 0, small.len() as u64);
+        let (enc_larger, crc_larger) =
+            crate::encode_article(&larger, "larger.bin", 2, 2, 16_384, 16_384 + 65_536);
+
+        // Pre-allocate enough capacity for `enc_large` and pre-populate with stale garbage
+        let mut buf = Vec::with_capacity(enc_large.len() + 1024);
+        buf.extend_from_slice(&[0xAA; 4096]);
+        let initial_cap = buf.capacity();
+        let initial_ptr = buf.as_ptr();
+
+        // First decode: overwrites stale data without reallocating
+        let meta1 = decode_yenc_into(&enc_large, &mut buf).unwrap();
+        assert_eq!(buf, large);
+        assert_eq!(meta1.crc32, crc_large);
+        assert_eq!(buf.capacity(), initial_cap);
+        assert_eq!(buf.as_ptr(), initial_ptr);
+
+        // Second decode (much smaller): truncates cleanly with zero stale trailing bytes, no realloc
+        let meta2 = decode_yenc_into(&enc_small, &mut buf).unwrap();
+        assert_eq!(buf, small);
+        assert_eq!(meta2.crc32, crc_small);
+        assert_eq!(buf.capacity(), initial_cap);
+        assert_eq!(buf.as_ptr(), initial_ptr);
+
+        // Third decode (exceeds initial capacity): grows cleanly
+        let meta3 = decode_yenc_into(&enc_larger, &mut buf).unwrap();
+        assert_eq!(buf, larger);
+        assert_eq!(meta3.crc32, crc_larger);
+        assert_eq!(meta3.part_begin, Some(16_384));
+        assert!(buf.capacity() >= enc_larger.len() - 128);
+
+        // Subsequent decode reuses the grown capacity without reallocating
+        let grown_cap = buf.capacity();
+        let grown_ptr = buf.as_ptr();
+        let meta4 = decode_yenc_into(&enc_large, &mut buf).unwrap();
+        assert_eq!(buf, large);
+        assert_eq!(meta4.crc32, crc_large);
+        assert_eq!(buf.capacity(), grown_cap);
+        assert_eq!(buf.as_ptr(), grown_ptr);
+    }
+
+    #[test]
+    fn test_decode_yenc_into_clears_buffer_and_preserves_capacity_on_errors() {
+        let mut buf = Vec::with_capacity(1024);
+        let cap = buf.capacity();
+        let ptr = buf.as_ptr();
+
+        // MissingHeader
+        buf.extend_from_slice(b"previous article bytes");
+        assert_parity(b"no header here\r\n=yend\r\n", &mut buf);
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), cap);
+        assert_eq!(buf.as_ptr(), ptr);
+
+        // MissingFooter
+        buf.extend_from_slice(b"previous article bytes");
+        assert_parity(
+            b"=ybegin line=128 size=5 name=test.bin\r\nHello\r\n",
+            &mut buf,
+        );
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), cap);
+        assert_eq!(buf.as_ptr(), ptr);
+
+        // CrcMismatch: decoded bytes written during body pass must be cleared on mismatch
+        let original = b"Hello, CRC check!";
+        let (mut bad_crc_article, _) =
+            crate::encode_article(original, "bad.bin", 1, 1, 0, original.len() as u64);
+        let needle = b"crc32=";
+        let pos = bad_crc_article
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .unwrap();
+        bad_crc_article[pos + needle.len()..pos + needle.len() + 8].copy_from_slice(b"DEADBEEF");
+
+        buf.extend_from_slice(b"previous article bytes");
+        assert_parity(&bad_crc_article, &mut buf);
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), cap);
+        assert_eq!(buf.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn test_decode_yenc_into_parity_across_sizes() {
+        let mut reused = Vec::new();
+        for &size in &[
+            0usize, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 1024, 10_000,
+        ] {
+            let data: Vec<u8> = (0..size).map(|i| ((i * 73 + 19) % 256) as u8).collect();
+            let (single, _) = crate::encode_article(&data, "single.bin", 1, 1, 0, size as u64);
+            assert_parity(&single, &mut reused);
+
+            let (multi, _) =
+                crate::encode_article(&data, "multi part.bin", 3, 5, 4096, 4096 + size as u64);
+            assert_parity(&multi, &mut reused);
+        }
     }
 }

@@ -1,6 +1,6 @@
 //! Functional tests: round-trip encode/decode, edge cases, error handling.
 
-use yenc_simd::{decode_yenc, encode_article};
+use yenc_simd::{YencMetadata, decode_yenc, decode_yenc_into, encode_article};
 
 // ---------------------------------------------------------------------------
 // Round-trip tests
@@ -121,4 +121,67 @@ fn test_decode_crc_mismatch_errors() {
         err.to_string().contains("CRC32 mismatch"),
         "expected CrcMismatch error, got: {err}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Buffer-reusing decode_yenc_into tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_decode_yenc_into_pooled_buffer_reuse_and_parity() {
+    // Realistic pooled-buffer workflow: allocate once for 1 MiB, then decode
+    // multiple articles of varying sizes and types into the same Vec without
+    // reallocating.
+    let one_mb: Vec<u8> = (0..1_048_576).map(|i| (i % 256) as u8).collect();
+    let all_bytes: Vec<u8> = (0u16..=255).map(|b| b as u8).collect();
+    let multipart = b"Hello, multipart pooled world!";
+
+    let (enc_1mb, crc_1mb) = encode_article(&one_mb, "large.bin", 1, 1, 0, one_mb.len() as u64);
+    let (enc_all, crc_all) = encode_article(&all_bytes, "all.bin", 1, 1, 0, all_bytes.len() as u64);
+    let (enc_multi, crc_multi) = encode_article(multipart, "multi.bin", 2, 4, 512, 4096);
+
+    let mut pool_buf = Vec::with_capacity(enc_1mb.len());
+    let cap = pool_buf.capacity();
+    let ptr = pool_buf.as_ptr();
+
+    // 1 MiB decode
+    let meta: YencMetadata = decode_yenc_into(&enc_1mb, &mut pool_buf).unwrap();
+    let baseline = decode_yenc(&enc_1mb).unwrap();
+    assert_eq!(pool_buf, baseline.data);
+    assert_eq!(meta.crc32, crc_1mb);
+    assert_eq!(meta.filename, baseline.filename);
+    assert_eq!(meta.file_size, baseline.file_size);
+    assert_eq!(pool_buf.capacity(), cap);
+    assert_eq!(pool_buf.as_ptr(), ptr);
+
+    // All 256 byte values (heavily escaped) into same buffer
+    let meta = decode_yenc_into(&enc_all, &mut pool_buf).unwrap();
+    assert_eq!(pool_buf, all_bytes);
+    assert_eq!(meta.crc32, crc_all);
+    assert_eq!(pool_buf.capacity(), cap);
+    assert_eq!(pool_buf.as_ptr(), ptr);
+
+    // Multipart article into same buffer
+    let meta = decode_yenc_into(&enc_multi, &mut pool_buf).unwrap();
+    let baseline = decode_yenc(&enc_multi).unwrap();
+    assert_eq!(pool_buf, baseline.data);
+    assert_eq!(meta.crc32, crc_multi);
+    assert_eq!(meta.part_number, baseline.part_number);
+    assert_eq!(meta.part_begin, baseline.part_begin);
+    assert_eq!(meta.part_end, baseline.part_end);
+    assert_eq!(meta.file_size, baseline.file_size);
+    assert_eq!(pool_buf.capacity(), cap);
+    assert_eq!(pool_buf.as_ptr(), ptr);
+
+    // Error clears output without dropping pooled capacity, followed by clean reuse
+    assert!(decode_yenc_into(b"", &mut pool_buf).is_err());
+    assert!(pool_buf.is_empty());
+    assert_eq!(pool_buf.capacity(), cap);
+    assert_eq!(pool_buf.as_ptr(), ptr);
+
+    let meta = decode_yenc_into(&enc_all, &mut pool_buf).unwrap();
+    assert_eq!(pool_buf, all_bytes);
+    assert_eq!(meta.crc32, crc_all);
+    assert_eq!(pool_buf.capacity(), cap);
+    assert_eq!(pool_buf.as_ptr(), ptr);
 }

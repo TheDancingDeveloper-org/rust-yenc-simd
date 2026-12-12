@@ -1,5 +1,5 @@
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use yenc::{decode_yenc, encode_article};
+use yenc_simd::{decode_yenc, decode_yenc_into, encode_article};
 
 fn bench_decode(c: &mut Criterion) {
     let mut group = c.benchmark_group("decode");
@@ -15,6 +15,18 @@ fn bench_decode(c: &mut Criterion) {
                 std::hint::black_box(result);
             });
         });
+
+        group.bench_with_input(
+            BenchmarkId::new("yenc_into", size),
+            &encoded,
+            |b, encoded| {
+                let mut buf = Vec::with_capacity(encoded.len());
+                b.iter(|| {
+                    let meta = decode_yenc_into(encoded, &mut buf).unwrap();
+                    std::hint::black_box((meta, buf.len()));
+                });
+            },
+        );
     }
     group.finish();
 }
